@@ -2,6 +2,8 @@
   import { playgroundModels, selectorModels } from "../../stores/api";
   import { persistentStore } from "../../stores/persistent";
   import { streamChatCompletion } from "../../lib/chatApi";
+  import { currentStats, startTracking, trackChunk } from "../../lib/generationStats";
+  import type { GenerationStats } from "../../lib/types";
   import { Button } from "$lib/components/ui/button/index.js";
   import { Input } from "$lib/components/ui/input/index.js";
   import { Textarea } from "$lib/components/ui/textarea/index.js";
@@ -22,6 +24,7 @@
     phase: Phase;
     elapsedMs: number;
     error?: string;
+    stats?: GenerationStats;
   };
   type TestEntry = { id: string; model: string };
 
@@ -197,6 +200,7 @@
 
   async function runOne(entry: TestEntry, signal: AbortSignal) {
     const start = performance.now();
+    const tracker = startTracking(start);
     let phaseStart = start;
     runs[entry.id] = { ...emptyRun(), status: "streaming" };
 
@@ -252,6 +256,11 @@
           loadingDone = parsed.loadingDone;
           nextPhase = parsed.nowPhase;
         }
+        // Loader progress shares the reasoning channel with generated text.
+        trackChunk(tracker, {
+          ...chunk,
+          reasoning_content: reasoningContent.slice(prev.reasoningContent.length),
+        }, now);
         if (chunk.content) nextPhase = "content";
 
         runs[entry.id] = {
@@ -269,7 +278,7 @@
       if (prev) {
         const now = performance.now();
         const accrued = accrue(prev, now);
-        runs[entry.id] = { ...prev, ...accrued, status: "done", elapsedMs: now - start };
+        runs[entry.id] = { ...prev, ...accrued, status: "done", elapsedMs: now - start, stats: currentStats(tracker, now, false) };
       }
     } catch (err) {
       const prev = runs[entry.id] ?? emptyRun();
@@ -637,6 +646,21 @@
                 <X class="size-3" />
               </Button>
             </div>
+            {#if run?.stats}
+              {@const stats = run.stats}
+              {@const gen = stats.generation}
+              <div class="flex flex-wrap gap-x-3 border-b border-border px-2 py-1 text-xs tabular-nums text-muted-foreground">
+                {#if stats.firstTokenMs !== undefined}
+                  <span title="Time to first generated token, including loading">TTFT {formatElapsed(stats.firstTokenMs)}</span>
+                {/if}
+                {#if stats.prompt.tokens !== undefined}<span>{stats.prompt.tokens} in</span>{/if}
+                {#if gen.tokens !== undefined}<span>{gen.approxTokens ? "≈" : ""}{gen.tokens} out</span>{/if}
+                {#if gen.perSecond !== undefined}
+                  <span>{gen.approxTokens || gen.approxTimings ? "≈" : ""}{gen.perSecond.toFixed(1)} tok/s</span>
+                {/if}
+                {#if stats.finishReason}<span class="truncate" title="Finish reason">{stats.finishReason}</span>{/if}
+              </div>
+            {/if}
             <div class="flex-1 min-h-0 overflow-y-auto font-mono text-xs px-2 py-1.5">
               {#if run?.loadingText}
                 <div class="bg-secondary/40 dark:bg-white/5 text-muted-foreground rounded-md px-2 py-1 mb-2 whitespace-pre-wrap">{run.loadingText.trim()}</div>
