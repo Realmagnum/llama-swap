@@ -41,3 +41,50 @@ test("Load Test excludes loader events from TTFT and estimated tokens", async ({
   await expect(cards.first()).not.toContainText(/TTFT|tok\/s| out/);
   await expect(cards.last()).toContainText("≈1 out");
 });
+
+for (const limit of [1, 2, 3]) {
+  test(`Load Test respects parallelism of ${limit}`, async ({ page }) => {
+    await queue(page, ["a", "b", "c"]);
+    const field = page.getByLabel("Max parallel");
+    await field.fill("0");
+    const go = page.getByRole("button", { name: "Go" });
+    await expect(go).toBeDisabled();
+    await field.fill(limit === 3 ? "" : String(limit));
+    const started: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    await page.route("**/v1/chat/completions", async (route) => {
+      const model = route.request().postDataJSON().model;
+      started.push(model);
+      await gate;
+      await route.fulfill(model === "a" ? { status: 429, body: "Busy" } : stream(answer));
+    });
+    await go.click();
+    await expect.poll(() => started.length).toBe(limit);
+    await expect(page.getByRole("listitem").filter({ hasText: "waiting" })).toHaveCount(3 - limit);
+    release();
+    await expect(go).toBeEnabled();
+    expect(started.sort()).toEqual(["a", "b", "c"]);
+    await expect(page.getByRole("listitem").first()).toContainText("429");
+    await expect(page.getByRole("listitem").last()).toContainText("done");
+  });
+}
+
+test("Stop keeps completed cards and skips the rest of the queue", async ({ page }) => {
+  await queue(page, ["a", "b", "c"]);
+  await page.getByLabel("Max parallel").fill("1");
+  const started: string[] = [];
+  await page.route("**/v1/chat/completions", async (route) => {
+    const model = route.request().postDataJSON().model;
+    started.push(model);
+    if (model === "a") await route.fulfill(stream(answer));
+  });
+  await page.getByRole("button", { name: "Go" }).click();
+  await expect.poll(() => started.length).toBe(2);
+  await page.getByRole("button", { name: "Stop" }).click();
+  const cards = page.getByRole("listitem");
+  await expect(cards.nth(0)).toContainText("done");
+  await expect(cards.nth(1)).toContainText("cancelled");
+  await expect(cards.nth(2)).toContainText("skipped");
+  expect(started).toEqual(["a", "b"]);
+});

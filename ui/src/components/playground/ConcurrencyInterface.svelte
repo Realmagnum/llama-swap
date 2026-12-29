@@ -9,7 +9,7 @@
   import { Textarea } from "$lib/components/ui/textarea/index.js";
   import { X } from "@lucide/svelte";
 
-  type Status = "waiting" | "streaming" | "done" | "error";
+  type Status = "cancelled" | "skipped" | "waiting" | "streaming" | "done" | "error";
   type Phase = "waiting" | "loading" | "reasoning" | "content";
   type RunState = {
     status: Status;
@@ -23,6 +23,7 @@
     contentMs: number;
     phase: Phase;
     elapsedMs: number;
+    offsetMs: number;
     error?: string;
     stats?: GenerationStats;
   };
@@ -37,6 +38,8 @@
   const maxTokensStore = persistentStore<number>("concurrency-max-tokens", DEFAULT_MAX_TOKENS);
   const testListStore = persistentStore<TestEntry[]>("concurrency-test-list", []);
 
+  let parallel = $state<number | null>(null);
+  let validLimit = $derived(parallel == null || (Number.isSafeInteger(parallel) && parallel >= 1));
   let runs = $state<Record<string, RunState>>({});
   let isRunning = $state(false);
   let abortController: AbortController | null = null;
@@ -45,7 +48,7 @@
 
   const timelineCollapsedStore = persistentStore<boolean>("concurrency-timeline-collapsed", false);
 
-  let timelineMaxMs = $derived(Math.max(100, ...Object.values(runs).map((r) => r.elapsedMs)));
+  let timelineMaxMs = $derived(Math.max(100, ...Object.values(runs).map((r) => r.offsetMs + r.elapsedMs)));
 
   let availableModels = $derived(
     $playgroundModels.filter(
@@ -61,7 +64,7 @@
     { label: "Peers", ids: peerModels.map((model) => model.id) },
   ].filter((section) => section.ids.length > 0));
   let hasModels = $derived(modeSections.length > 0);
-  let canRun = $derived(!isRunning && $testListStore.length > 0 && $promptStore.trim() !== "");
+  let canRun = $derived(validLimit && !isRunning && $testListStore.length > 0 && $promptStore.trim() !== "");
 
   function newId(): string {
     if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
@@ -139,6 +142,7 @@
       contentMs: 0,
       phase: "waiting",
       elapsedMs: 0,
+      offsetMs: 0,
     };
   }
 
@@ -198,11 +202,11 @@
     };
   }
 
-  async function runOne(entry: TestEntry, signal: AbortSignal) {
+  async function runOne(entry: TestEntry, signal: AbortSignal, batchStart: number) {
     const start = performance.now();
     const tracker = startTracking(start);
     let phaseStart = start;
-    runs[entry.id] = { ...emptyRun(), status: "streaming" };
+    runs[entry.id] = { ...emptyRun(), status: "streaming", offsetMs: start - batchStart };
 
     const accrue = (
       prev: RunState,
@@ -284,11 +288,11 @@
       const prev = runs[entry.id] ?? emptyRun();
       const now = performance.now();
       const accrued = accrue(prev, now);
-      const aborted = err instanceof Error && err.name === "AbortError";
+      const aborted = signal.aborted || (err instanceof Error && err.name === "AbortError");
       runs[entry.id] = {
         ...prev,
         ...accrued,
-        status: "error",
+        status: aborted ? "cancelled" : "error",
         elapsedMs: now - start,
         error: aborted ? "aborted" : err instanceof Error ? err.message : String(err),
       };
@@ -308,7 +312,19 @@
     isRunning = true;
     abortController = new AbortController();
     try {
-      await Promise.allSettled(entries.map((e) => runOne(e, abortController!.signal)));
+      const { signal } = abortController;
+      const batchStart = performance.now();
+      let next = 0;
+      async function worker() {
+        while (!signal.aborted && next < entries.length) {
+          await runOne(entries[next++], signal, batchStart);
+        }
+      }
+      const workers = Math.min(parallel ?? entries.length, entries.length);
+      await Promise.allSettled(Array.from({ length: workers }, worker));
+      for (const entry of entries.slice(next)) {
+        runs[entry.id].status = "skipped";
+      }
     } finally {
       isRunning = false;
       abortController = null;
@@ -363,6 +379,8 @@
 
   function statusBadgeClass(status: Status): string {
     switch (status) {
+      case "cancelled":
+      case "skipped":
       case "waiting":
         return "bg-gray-200 text-gray-700 dark:bg-gray-700 dark:text-gray-200";
       case "streaming":
@@ -380,6 +398,7 @@
   }
 
   function resetDefaults() {
+    parallel = null;
     promptStore.set(DEFAULT_PROMPT);
     maxTokensStore.set(DEFAULT_MAX_TOKENS);
   }
@@ -398,7 +417,7 @@
         <Button
           onclick={run}
           disabled={!canRun}
-          title={$testListStore.length === 0 ? "Add models from the list below" : "Run concurrent requests"}
+          title={$testListStore.length === 0 ? "Add models from the list below" : "Run queued requests"}
         >
           <span class="mr-1 inline-block align-middle" aria-hidden="true">▶</span>Go
         </Button>
@@ -465,15 +484,16 @@
         bind:value={$promptStore}
         disabled={isRunning}
       ></Textarea>
-      <label for="concurrency-max-tokens" class="text-xs font-medium text-muted-foreground">max_tokens</label>
-      <Input
-        id="concurrency-max-tokens"
-        type="number"
-        min="1"
-        class="h-8 text-sm"
-        bind:value={$maxTokensStore}
-        disabled={isRunning}
-      />
+      <div class="grid grid-cols-2 gap-2">
+        <label class="text-xs font-medium text-muted-foreground" for="parallel-limit">Max parallel</label>
+        <label for="concurrency-max-tokens" class="text-xs font-medium text-muted-foreground">max_tokens</label>
+        <Input id="parallel-limit" type="number" min="1" step="1" placeholder="All" class="h-8 text-sm"
+          title="Leave blank for all requests, or enter 1 to run sequentially"
+          bind:value={parallel} disabled={isRunning} aria-invalid={!validLimit} />
+        <Input id="concurrency-max-tokens"
+          type="number" min="1" class="h-8 text-sm"
+          bind:value={$maxTokensStore} disabled={isRunning} />
+      </div>
     </div>
   </div>
 
@@ -484,13 +504,13 @@
         <div class="max-w-md text-sm text-muted-foreground space-y-4">
           <h4 class="text-base font-semibold text-foreground pb-0">Load Test</h4>
           <p>
-            Fire several streaming chat completions at llama-swap at the same time to see how it handles parallel
+            Fire several streaming chat completions at llama-swap to see how it handles parallel
             loading and concurrent inference. Each request streams into its own panel with a live timer and status.
           </p>
           <ol class="list-decimal list-inside space-y-1">
             <li>Click models on the left to queue them — repeat a model to hit it with parallel requests.</li>
             <li>Tweak the prompt and <code>max_tokens</code> if you want.</li>
-            <li>Press <span class="font-semibold text-foreground">Go</span> to launch them concurrently.</li>
+            <li>Press <span class="font-semibold text-foreground">Go</span> to start. Set Max parallel to 1 for sequential requests or leave it blank to launch all at once.</li>
           </ol>
           <p class="text-xs">Tip: drag a result card's header to reorder, or hit × to drop it.</p>
         </div>
@@ -548,6 +568,7 @@
               <div class="flex flex-col gap-1 mt-1">
                 {#each $testListStore as entry, i (entry.id)}
                   {@const run = runs[entry.id]}
+                  {@const offset = run ? (run.offsetMs / timelineMaxMs) * 100 : 0}
                   {@const waitingPct = run ? (run.waitingMs / timelineMaxMs) * 100 : 0}
                   {@const loadingPct = run ? (run.loadingMs / timelineMaxMs) * 100 : 0}
                   {@const reasoningPct = run ? (run.reasoningMs / timelineMaxMs) * 100 : 0}
@@ -568,34 +589,34 @@
                       {#if run && run.waitingMs > 0}
                         <div
                           class="absolute top-0.5 bottom-0.5 rounded-l-sm transition-all {waitingBarClass(run)}"
-                          style="left: 0; width: {waitingPct}%;"
+                          style="left: {offset}%; width: {waitingPct}%;"
                           title="waiting {formatElapsed(run.waitingMs)}"
                         ></div>
                       {/if}
                       {#if run && run.loadingMs > 0}
                         <div
                           class="absolute top-0.5 bottom-0.5 transition-all {loadingBarClass(run)} {run.waitingMs === 0 ? 'rounded-l-sm' : ''}"
-                          style="left: {waitingPct}%; width: {loadingPct}%;"
+                          style="left: {offset + waitingPct}%; width: {loadingPct}%;"
                           title="loading {formatElapsed(run.loadingMs)}"
                         ></div>
                       {/if}
                       {#if run && run.reasoningMs > 0}
                         <div
                           class="absolute top-0.5 bottom-0.5 transition-all {reasoningBarClass(run)} {run.waitingMs === 0 && run.loadingMs === 0 ? 'rounded-l-sm' : ''}"
-                          style="left: {waitingPct + loadingPct}%; width: {reasoningPct}%;"
+                          style="left: {offset + waitingPct + loadingPct}%; width: {reasoningPct}%;"
                           title="reasoning {formatElapsed(run.reasoningMs)}"
                         ></div>
                       {/if}
                       {#if run && run.contentMs > 0}
                         <div
                           class="absolute top-0.5 bottom-0.5 transition-all {contentBarClass(run)} {run.waitingMs === 0 && run.loadingMs === 0 && run.reasoningMs === 0 ? 'rounded-l-sm' : ''} {run.status === 'done' || run.status === 'error' ? 'rounded-r-sm' : ''}"
-                          style="left: {waitingPct + loadingPct + reasoningPct}%; width: {contentPct}%;"
+                          style="left: {offset + waitingPct + loadingPct + reasoningPct}%; width: {contentPct}%;"
                           title="content {formatElapsed(run.contentMs)}"
                         ></div>
                       {/if}
                     </div>
                     <div class="w-16 shrink-0 pl-2 tabular-nums text-muted-foreground text-right">
-                      {run ? formatElapsed(run.elapsedMs) : "—"}
+                      {run && run.status !== "skipped" && run.status !== "waiting" ? formatElapsed(run.elapsedMs) : "—"}
                     </div>
                   </div>
                 {/each}
@@ -631,7 +652,7 @@
               <span class="text-muted-foreground tabular-nums text-xs w-5 text-right">{i + 1}.</span>
               <span class="flex-1 truncate text-sm font-medium" title={entry.model}>{entry.model}</span>
               <span class="text-xs tabular-nums text-muted-foreground">
-                {run ? formatElapsed(run.elapsedMs) : "—"}
+                {run && run.status !== "skipped" && run.status !== "waiting" ? formatElapsed(run.elapsedMs) : "—"}
               </span>
               <span class="status text-[10px] {statusBadgeClass(status)}">{status}</span>
               <Button
