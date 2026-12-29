@@ -88,3 +88,26 @@ test("Stop keeps completed cards and skips the rest of the queue", async ({ page
   await expect(cards.nth(2)).toContainText("skipped");
   expect(started).toEqual(["a", "b"]);
 });
+
+test("Markdown preserves duplicate rows and excludes private text", async ({ page }) => {
+  await queue(page, ["a|b", "a|b", "broken"]);
+  await page.getByLabel("Prompt", { exact: true }).fill("private prompt");
+  await page.getByLabel("Max parallel").fill("1");
+  await page.route("**/v1/chat/completions", (route) => route.fulfill(
+    route.request().postDataJSON().model === "broken"
+      ? { status: 500, body: "private error" }
+      : stream({ choices: [{ delta: { content: "private output" } }] })
+  ));
+  await page.getByRole("button", { name: "Go" }).click();
+  await expect(page.getByRole("row")).toHaveCount(4);
+  await page.getByLabel("Max parallel").fill("3");
+  const download = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Export Markdown" }).click();
+  const file = await download;
+  expect(file.suggestedFilename()).toBe("load-test.md");
+  const report = await (await import("node:fs/promises")).readFile(await file.path(), "utf8");
+  expect(report).toContain("Max parallel: 1");
+  expect(report.split("a\\|b")).toHaveLength(3);
+  expect(report).toContain("broken | error");
+  expect(report).not.toContain("private");
+});

@@ -2,7 +2,7 @@
   import { playgroundModels, selectorModels } from "../../stores/api";
   import { persistentStore } from "../../stores/persistent";
   import { streamChatCompletion } from "../../lib/chatApi";
-  import { currentStats, startTracking, trackChunk } from "../../lib/generationStats";
+  import { tokensPerSecond, currentStats, startTracking, trackChunk } from "../../lib/generationStats";
   import type { GenerationStats } from "../../lib/types";
   import { Button } from "$lib/components/ui/button/index.js";
   import { Input } from "$lib/components/ui/input/index.js";
@@ -304,6 +304,7 @@
   async function run() {
     if (!canRun) return;
     const entries = $testListStore;
+    runSettings = `Max parallel: ${parallel ?? "All"} · Max tokens: ${$maxTokensStore}`;
     const initial: Record<string, RunState> = {};
     for (const e of entries) {
       initial[e.id] = emptyRun();
@@ -395,6 +396,43 @@
   function formatElapsed(ms: number): string {
     if (ms < 1000) return `${Math.round(ms)}ms`;
     return `${(ms / 1000).toFixed(2)}s`;
+  }
+
+  const headings = ["#", "Requested model", "Status", "Elapsed ms", "TTFT ms", "In", "Out", "Gen tok/s", "E2E tok/s"];
+  let runSettings = $state("");
+  let rows = $derived.by(() => {
+    if (isRunning) return [];
+    return $testListStore.flatMap((entry, index) => {
+      const run = runs[entry.id];
+      if (!run) return [];
+      const stats = run.stats;
+      const gen = stats?.generation;
+      const estimated = gen?.approxTokens ? "≈" : "";
+      const e2e = tokensPerSecond(gen?.tokens, run.elapsedMs);
+      return [[
+        String(index + 1), entry.model, run.status,
+        run.status === "skipped" ? "—" : run.elapsedMs.toFixed(0),
+        stats?.firstTokenMs?.toFixed(0) ?? "—",
+        stats?.prompt.tokens?.toString() ?? "—",
+        gen?.tokens === undefined ? "—" : estimated + gen.tokens,
+        gen?.perSecond === undefined ? "—" : (gen.approxTimings ? "≈" : estimated) + gen.perSecond.toFixed(1),
+        e2e === undefined ? "—" : estimated + e2e.toFixed(1),
+      ]];
+    });
+  });
+
+  function downloadReport() {
+    const escapeCell = (value: string) => value.replace(/[\r\n]+/g, " ").replace(/[\\|<>\[\]*_~&`]/g, "\\$&");
+    const table = [headings, headings.map(() => "---"), ...rows]
+      .map((row) => "| " + row.map(escapeCell).join(" | ") + " |")
+      .join("\n");
+    const text = `# Load Test\n\n${runSettings}\n\n${table}\n\n≈ estimated. Elapsed time excludes the client queue.\n`;
+    const link = document.createElement("a");
+    const url = URL.createObjectURL(new Blob([text], { type: "text/markdown;charset=utf-8" }));
+    link.href = url;
+    link.download = "load-test.md";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   function resetDefaults() {
@@ -624,6 +662,35 @@
             </div>
           {/if}
         </div>
+      {#if rows.length}
+        <details class="mb-3 rounded-md border border-border text-xs" open>
+          <summary class="cursor-pointer px-2 py-2 font-medium">Results ({rows.length})</summary>
+          <div class="flex items-center justify-between gap-2 px-2 pb-2 text-muted-foreground">
+            <span>{runSettings} · ≈ estimated</span>
+            <Button variant="outline" size="sm" onclick={downloadReport}>Export Markdown</Button>
+          </div>
+          <div class="max-h-56 overflow-auto">
+            <table class="w-full whitespace-nowrap text-right tabular-nums">
+              <thead class="sticky top-0 bg-secondary">
+                <tr>
+                  {#each headings as label, i}
+                    <th class="px-2 py-1.5 font-medium" class:text-left={i === 1}>{label}</th>
+                  {/each}
+                </tr>
+              </thead>
+              <tbody>
+                {#each rows as row}
+                  <tr class="border-t border-border hover:bg-accent">
+                    {#each row as value, i}
+                      <td class="px-2 py-1.5" class:text-left={i === 1}>{value}</td>
+                    {/each}
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      {/if}
       <div class="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 gap-3" role="list">
         {#each $testListStore as entry, i (entry.id)}
           {@const run = runs[entry.id]}
